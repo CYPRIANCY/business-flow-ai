@@ -1,0 +1,312 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum CurrencyCode {
+  NGN
+  USD
+  GBP
+  EUR
+  GHS
+  KES
+  ZAR
+  AED
+}
+
+enum BusinessRole {
+  OWNER
+  MEMBER
+}
+
+enum WelcomeEmailStatus {
+  NOT_SENT
+  SENDING
+  SENT
+  FAILED
+}
+
+enum EnquiryStatus {
+  NEW
+  CONTACTED
+  QUOTATION_SENT
+  WON
+  LOST
+  ON_HOLD
+}
+
+enum TaskStatus {
+  OPEN
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum TaskPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+enum FollowUpStatus {
+  PENDING
+  COMPLETED
+  CANCELLED
+}
+
+enum ActivityEntityType {
+  BUSINESS
+  CUSTOMER
+  ENQUIRY
+  TASK
+  FOLLOW_UP
+}
+
+model Business {
+  id              String       @id @default(cuid())
+  name            String       @db.VarChar(160)
+  defaultCurrency CurrencyCode @default(NGN) @map("default_currency")
+  timezone        String       @default("Africa/Lagos") @db.VarChar(64)
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  members    BusinessMember[]
+  sessions   Session[]
+  customers  Customer[]
+  enquiries  Enquiry[]
+  tasks      Task[]
+  followUps  FollowUp[]
+  activities ActivityEvent[]
+
+  @@map("businesses")
+}
+
+model User {
+  id                    String             @id @default(cuid())
+  name                  String             @db.VarChar(120)
+  email                 String             @unique @db.VarChar(255)
+  passwordHash          String             @map("password_hash") @db.VarChar(255)
+  emailVerifiedAt       DateTime?          @map("email_verified_at") @db.Timestamptz(3)
+  welcomeEmailStatus    WelcomeEmailStatus @default(NOT_SENT) @map("welcome_email_status")
+  welcomeEmailClaimedAt DateTime?          @map("welcome_email_claimed_at") @db.Timestamptz(3)
+  welcomeEmailSentAt    DateTime?          @map("welcome_email_sent_at") @db.Timestamptz(3)
+  welcomeEmailMessageId String?            @map("welcome_email_message_id") @db.VarChar(128)
+  welcomeEmailLastError String?            @map("welcome_email_last_error") @db.VarChar(160)
+  createdAt             DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  memberships             BusinessMember[]
+  sessions                Session[]
+  emailVerificationTokens EmailVerificationToken[]
+  passwordResetTokens     PasswordResetToken[]
+  assignedTasks           Task[]                   @relation("TaskAssignee")
+  activities              ActivityEvent[]          @relation("ActivityActor")
+
+  @@map("users")
+}
+
+model Session {
+  id         String    @id @default(cuid())
+  userId     String    @map("user_id")
+  businessId String    @map("business_id")
+  tokenHash  String    @unique @map("token_hash") @db.VarChar(64)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(3)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(3)
+  lastSeenAt DateTime? @map("last_seen_at") @db.Timestamptz(3)
+  userAgent  String?   @map("user_agent") @db.VarChar(255)
+  ipAddress  String?   @map("ip_address") @db.VarChar(64)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([businessId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model EmailVerificationToken {
+  id        String    @id @default(cuid())
+  userId    String    @map("user_id")
+  tokenHash String    @unique @map("token_hash") @db.VarChar(64)
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(3)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(3)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("email_verification_tokens")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String    @map("user_id")
+  tokenHash String    @unique @map("token_hash") @db.VarChar(64)
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(3)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(3)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("password_reset_tokens")
+}
+
+model BusinessMember {
+  id         String       @id @default(cuid())
+  businessId String       @map("business_id")
+  userId     String       @map("user_id")
+  role       BusinessRole @default(OWNER)
+  createdAt  DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([businessId, userId])
+  @@index([userId])
+  @@map("business_members")
+}
+
+model Customer {
+  id          String    @id @default(cuid())
+  businessId  String    @map("business_id")
+  name        String    @db.VarChar(160)
+  phone       String    @db.VarChar(40)
+  email       String?   @db.VarChar(255)
+  companyName String?   @map("company_name") @db.VarChar(160)
+  notes       String?   @db.Text
+  archivedAt  DateTime? @map("archived_at") @db.Timestamptz(3)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  business  Business   @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  enquiries Enquiry[]
+  tasks     Task[]
+  followUps FollowUp[]
+
+  @@index([businessId, archivedAt])
+  @@index([businessId, name])
+  @@index([businessId, createdAt])
+  @@map("customers")
+}
+
+model Enquiry {
+  id              String        @id @default(cuid())
+  businessId      String        @map("business_id")
+  customerId      String?       @map("customer_id")
+  prospectName    String?       @map("prospect_name") @db.VarChar(160)
+  prospectPhone   String?       @map("prospect_phone") @db.VarChar(40)
+  prospectEmail   String?       @map("prospect_email") @db.VarChar(255)
+  prospectCompany String?       @map("prospect_company") @db.VarChar(160)
+  title           String        @db.VarChar(200)
+  description     String?       @db.Text
+  source          String        @db.VarChar(80)
+  status          EnquiryStatus @default(NEW)
+  estimatedValue  Decimal?      @map("estimated_value") @db.Decimal(14, 2)
+  currency        CurrencyCode  @default(NGN)
+  receivedAt      DateTime      @default(now()) @map("received_at") @db.Timestamptz(3)
+  nextFollowUpAt  DateTime?     @map("next_follow_up_at") @db.Timestamptz(3)
+  lostReason      String?       @map("lost_reason") @db.Text
+  archivedAt      DateTime?     @map("archived_at") @db.Timestamptz(3)
+  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  business  Business   @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  customer  Customer?  @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  tasks     Task[]
+  followUps FollowUp[]
+
+  @@index([businessId, status, archivedAt])
+  @@index([businessId, customerId])
+  @@index([businessId, nextFollowUpAt])
+  @@index([businessId, currency])
+  @@index([businessId, receivedAt])
+  @@map("enquiries")
+}
+
+model Task {
+  id          String       @id @default(cuid())
+  businessId  String       @map("business_id")
+  customerId  String?      @map("customer_id")
+  enquiryId   String?      @map("enquiry_id")
+  assigneeId  String?      @map("assignee_id")
+  title       String       @db.VarChar(200)
+  description String?      @db.Text
+  status      TaskStatus   @default(OPEN)
+  priority    TaskPriority @default(MEDIUM)
+  dueAt       DateTime?    @map("due_at") @db.Timestamptz(3)
+  completedAt DateTime?    @map("completed_at") @db.Timestamptz(3)
+  archivedAt  DateTime?    @map("archived_at") @db.Timestamptz(3)
+  createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  business  Business   @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  customer  Customer?  @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  enquiry   Enquiry?   @relation(fields: [enquiryId], references: [id], onDelete: SetNull)
+  assignee  User?      @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  followUps FollowUp[]
+
+  @@index([businessId, status, archivedAt])
+  @@index([businessId, dueAt])
+  @@index([businessId, priority])
+  @@index([businessId, customerId])
+  @@index([businessId, enquiryId])
+  @@index([businessId, assigneeId])
+  @@map("tasks")
+}
+
+model FollowUp {
+  id          String         @id @default(cuid())
+  businessId  String         @map("business_id")
+  customerId  String?        @map("customer_id")
+  enquiryId   String?        @map("enquiry_id")
+  taskId      String?        @map("task_id")
+  dueAt       DateTime       @map("due_at") @db.Timestamptz(3)
+  status      FollowUpStatus @default(PENDING)
+  notes       String?        @db.Text
+  outcome     String?        @db.Text
+  completedAt DateTime?      @map("completed_at") @db.Timestamptz(3)
+  createdAt   DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  business Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  enquiry  Enquiry?  @relation(fields: [enquiryId], references: [id], onDelete: SetNull)
+  task     Task?     @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  @@index([businessId, status, dueAt])
+  @@index([businessId, customerId])
+  @@index([businessId, enquiryId])
+  @@index([businessId, taskId])
+  @@map("follow_ups")
+}
+
+model ActivityEvent {
+  id         String             @id @default(cuid())
+  businessId String             @map("business_id")
+  actorId    String?            @map("actor_id")
+  entityType ActivityEntityType @map("entity_type")
+  entityId   String             @map("entity_id") @db.VarChar(64)
+  action     String             @db.VarChar(80)
+  summary    String             @db.VarChar(280)
+  metadata   Json?
+  createdAt  DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  actor    User?    @relation("ActivityActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([businessId, createdAt])
+  @@index([businessId, entityType, entityId])
+  @@map("activity_events")
+}
