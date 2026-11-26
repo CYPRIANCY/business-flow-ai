@@ -1,0 +1,63 @@
+name: PostgreSQL Integration Tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: postgres-integration-tests
+  cancel-in-progress: false
+
+jobs:
+  integration-tests:
+    name: Stage 3A.2 Enquiries PostgreSQL Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: businessflow_test
+          POSTGRES_USER: bf_test_user
+          POSTGRES_PASSWORD: bf_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bf_test_user -d businessflow_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+          --health-start-period 5s
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Generate Prisma Client
+        run: npm run prisma:generate
+
+      - name: Apply Prisma migrations to ephemeral PostgreSQL
+        env:
+          DATABASE_URL: postgresql://bf_test_user:bf_test_password@localhost:5432/businessflow_test?schema=public
+          TEST_DATABASE_URL: postgresql://bf_test_user:bf_test_password@localhost:5432/businessflow_test?schema=public
+        run: npx prisma migrate deploy
+
+      - name: Run Stage 3A.2 Enquiries PostgreSQL integration tests
+        env:
+          DATABASE_URL: postgresql://bf_test_user:bf_test_password@localhost:5432/businessflow_test?schema=public
+          TEST_DATABASE_URL: postgresql://bf_test_user:bf_test_password@localhost:5432/businessflow_test?schema=public
+        run: npx vitest run server/tests/enquiries.integration.test.ts

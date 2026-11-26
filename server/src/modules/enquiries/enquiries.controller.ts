@@ -3,6 +3,7 @@ import { AppError } from '../../utils/AppError.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { defaultEnquiriesService, type EnquiriesService } from './enquiries.service.js';
 import type {
+  ConvertEnquiryToCustomerInput,
   CreateEnquiryInput,
   EnquiryListQuery,
   UpdateEnquiryInput,
@@ -78,10 +79,31 @@ export function createEnquiriesController(
     });
   });
 
+  const convertToCustomer = asyncHandler(async (req: Request, res: Response) => {
+    if (!req.auth) {
+      throw new AppError('Authentication is required.', 401, 'UNAUTHORIZED');
+    }
+
+    const { id } = req.params as { id: string };
+    const input = (req.body ?? {}) as ConvertEnquiryToCustomerInput;
+    const result = await enquiriesService.convertToCustomer(
+      req.auth.businessId,
+      req.auth.userId,
+      id,
+      input
+    );
+
+    return res.status(201).json({
+      success: true,
+      data: result,
+    });
+  });
+
   return {
     create,
     list,
     getById,
     update,
+    convertToCustomer,
   };
 }

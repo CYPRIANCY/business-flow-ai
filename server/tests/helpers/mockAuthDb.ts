@@ -210,7 +210,12 @@ export function createMockAuthDatabase() {
     };
   }
 
-  function buildClient(store: typeof state, heldReleases?: Array<() => void>) {
+  interface MockTxContext {
+    heldReleases: Array<() => void>;
+    snapshot: typeof state;
+  }
+
+  function buildClient(store: typeof state, txContext?: MockTxContext) {
     const db = {
       user: {
         findUnique: async ({ where, select }: any) => {
@@ -932,34 +937,38 @@ export function createMockAuthDatabase() {
         },
       },
       $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
-        if (heldReleases && typeof values[0] === 'string') {
+        if (txContext && typeof values[0] === 'string') {
           const sql = strings.join(' ');
           const prefix = sql.includes('"enquiries"') ? 'enquiry' : 'user';
           const release = await acquireLock(`${prefix}:${values[0]}`);
-          heldReleases.push(release);
+          txContext.heldReleases.push(release);
+          // Refresh rollback snapshot after acquiring the row lock to match READ COMMITTED semantics
+          txContext.snapshot = cloneState(store);
         }
         return [];
       },
       $transaction: async <T>(fn: (tx: any) => Promise<T>): Promise<T> => {
-        const snapshot = cloneState(store);
-        const heldReleases: Array<() => void> = [];
+        const txContext: MockTxContext = {
+          heldReleases: [],
+          snapshot: cloneState(store),
+        };
         try {
-          return await fn(buildClient(store, heldReleases));
+          return await fn(buildClient(store, txContext));
         } catch (err) {
-          store.users = snapshot.users;
-          store.businesses = snapshot.businesses;
-          store.businessMembers = snapshot.businessMembers;
-          store.sessions = snapshot.sessions;
-          store.verificationTokens = snapshot.verificationTokens;
-          store.passwordResetTokens = snapshot.passwordResetTokens;
-          store.activities = snapshot.activities;
-          store.customers = snapshot.customers;
-          store.enquiries = snapshot.enquiries;
-          store.tasks = snapshot.tasks;
-          store.followUps = snapshot.followUps;
+          store.users = txContext.snapshot.users;
+          store.businesses = txContext.snapshot.businesses;
+          store.businessMembers = txContext.snapshot.businessMembers;
+          store.sessions = txContext.snapshot.sessions;
+          store.verificationTokens = txContext.snapshot.verificationTokens;
+          store.passwordResetTokens = txContext.snapshot.passwordResetTokens;
+          store.activities = txContext.snapshot.activities;
+          store.customers = txContext.snapshot.customers;
+          store.enquiries = txContext.snapshot.enquiries;
+          store.tasks = txContext.snapshot.tasks;
+          store.followUps = txContext.snapshot.followUps;
           throw err;
         } finally {
-          for (const release of heldReleases) {
+          for (const release of txContext.heldReleases) {
             release();
           }
         }
@@ -1080,7 +1089,13 @@ export function createMockAuthDatabase() {
     if (where.archivedAt?.not === null && archivedAt === null) return false;
     if (where.status && e.status !== where.status) return false;
     if (where.currency && e.currency !== where.currency) return false;
-    if (where.customerId && e.customerId !== where.customerId) return false;
+    if ('customerId' in where && where.customerId !== undefined) {
+      if (where.customerId === null) {
+        if ((e.customerId ?? null) !== null) return false;
+      } else if (e.customerId !== where.customerId) {
+        return false;
+      }
+    }
     if (where.source) {
       if (typeof where.source === 'string') {
         if (e.source !== where.source) return false;
@@ -1215,8 +1230,20 @@ export function createMockAuthDatabase() {
     }
 
     if (where.priority && (t.priority ?? 'MEDIUM') !== where.priority) return false;
-    if (where.customerId && t.customerId !== where.customerId) return false;
-    if (where.enquiryId && t.enquiryId !== where.enquiryId) return false;
+    if ('customerId' in where && where.customerId !== undefined) {
+      if (where.customerId === null) {
+        if ((t.customerId ?? null) !== null) return false;
+      } else if (t.customerId !== where.customerId) {
+        return false;
+      }
+    }
+    if ('enquiryId' in where && where.enquiryId !== undefined) {
+      if (where.enquiryId === null) {
+        if ((t.enquiryId ?? null) !== null) return false;
+      } else if (t.enquiryId !== where.enquiryId) {
+        return false;
+      }
+    }
     if (where.assigneeId && t.assigneeId !== where.assigneeId) return false;
 
     if ('dueAt' in where) {
@@ -1426,9 +1453,27 @@ export function createMockAuthDatabase() {
       }
     }
 
-    if (where.customerId && f.customerId !== where.customerId) return false;
-    if (where.enquiryId && f.enquiryId !== where.enquiryId) return false;
-    if (where.taskId && f.taskId !== where.taskId) return false;
+    if ('customerId' in where && where.customerId !== undefined) {
+      if (where.customerId === null) {
+        if ((f.customerId ?? null) !== null) return false;
+      } else if (f.customerId !== where.customerId) {
+        return false;
+      }
+    }
+    if ('enquiryId' in where && where.enquiryId !== undefined) {
+      if (where.enquiryId === null) {
+        if ((f.enquiryId ?? null) !== null) return false;
+      } else if (f.enquiryId !== where.enquiryId) {
+        return false;
+      }
+    }
+    if ('taskId' in where && where.taskId !== undefined) {
+      if (where.taskId === null) {
+        if ((f.taskId ?? null) !== null) return false;
+      } else if (f.taskId !== where.taskId) {
+        return false;
+      }
+    }
 
     if (where.dueAt && typeof where.dueAt === 'object') {
       const dueMs = f.dueAt?.getTime() ?? 0;
@@ -1457,7 +1502,13 @@ export function createMockAuthDatabase() {
         : null;
 
       const matched = where.OR.some((clause: any) => {
-        if (clause.dueAt !== undefined || clause.status !== undefined) {
+        if (
+          clause.dueAt !== undefined ||
+          clause.status !== undefined ||
+          clause.enquiryId !== undefined ||
+          clause.customerId !== undefined ||
+          clause.taskId !== undefined
+        ) {
           return matchesFollowUpWhere(f, clause);
         }
         for (const field of ['notes', 'outcome'] as const) {
@@ -1491,6 +1542,15 @@ export function createMockAuthDatabase() {
         }
         if (clause.task && linkedTask) {
           if (clause.task.title && matchesStringCondition(linkedTask.title, clause.task.title)) {
+            return true;
+          }
+          const taskWhere = clause.task.is ?? clause.task;
+          if (
+            taskWhere &&
+            typeof taskWhere === 'object' &&
+            !clause.task.title &&
+            matchesTaskWhere(linkedTask, taskWhere)
+          ) {
             return true;
           }
         }

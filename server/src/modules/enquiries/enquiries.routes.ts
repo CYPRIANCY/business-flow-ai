@@ -5,6 +5,7 @@ import { validateRequest } from '../../middleware/validateRequest.js';
 import { createEnquiriesController } from './enquiries.controller.js';
 import { defaultEnquiriesService, type EnquiriesService } from './enquiries.service.js';
 import {
+  convertEnquiryToCustomerBodySchema,
   createEnquiryBodySchema,
   enquiryIdParamSchema,
   enquiryListQuerySchema,
@@ -54,6 +55,16 @@ export function createEnquiriesRouter(deps: EnquiriesRouterDeps = {}) {
       body: updateEnquiryBodySchema,
     }),
     controller.update
+  );
+
+  router.post(
+    '/:id/convert-to-customer',
+    requireSameOrigin,
+    validateRequest({
+      params: enquiryIdParamSchema,
+      body: convertEnquiryToCustomerBodySchema,
+    }),
+    controller.convertToCustomer
   );
 
   return router;

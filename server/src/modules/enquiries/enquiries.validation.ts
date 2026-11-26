@@ -182,6 +182,29 @@ export const enquiryListQuerySchema = z
     }
   });
 
+export const convertEnquiryToCustomerBodySchema = z.preprocess(
+  (value) => (value === undefined ? {} : value),
+  z
+    .object({
+      name: z
+        .string()
+        .trim()
+        .min(2, 'Customer name must be at least 2 characters.')
+        .max(160, 'Customer name must be 160 characters or fewer.')
+        .optional(),
+      phone: z
+        .string()
+        .trim()
+        .min(3, 'Phone number must be at least 3 characters.')
+        .max(40, 'Phone number must be 40 characters or fewer.')
+        .optional(),
+      email: normalizedOptionalEmailSchema,
+      companyName: optionalNullableTrimmedString(160, 'Company name'),
+      notes: optionalNullableTrimmedString(5000, 'Notes'),
+    })
+    .strict()
+);
+
 export function isMeaningfulLostReason(value: string | null | undefined): boolean {
   return typeof value === 'string' && value.trim().length >= MIN_LOST_REASON_LENGTH;
 }
@@ -189,3 +212,6 @@ export function isMeaningfulLostReason(value: string | null | undefined): boolea
 export type CreateEnquiryInput = z.infer<typeof createEnquiryBodySchema>;
 export type UpdateEnquiryInput = z.infer<typeof updateEnquiryBodySchema>;
 export type EnquiryListQuery = z.infer<typeof enquiryListQuerySchema>;
+export type ConvertEnquiryToCustomerInput = z.infer<
+  typeof convertEnquiryToCustomerBodySchema
+>;

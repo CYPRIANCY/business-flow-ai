@@ -4,6 +4,11 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 import { SUPPORTED_CURRENCIES } from '../src/config/constants.js';
 import { createAuthMiddleware } from '../src/middleware/auth.js';
+import {
+  createApiRateLimiter,
+  createAuthRateLimiter,
+  createVerifyEmailRateLimiter,
+} from '../src/middleware/rateLimiter.js';
 import { createActivityRouter } from '../src/modules/activity/activity.routes.js';
 import { ActivityService } from '../src/modules/activity/activity.service.js';
 import { createAuthRouter } from '../src/modules/auth/auth.routes.js';
@@ -14,6 +19,10 @@ import { EmailService } from '../src/modules/email/email.service.js';
 import type { EmailMessage, EmailProvider, EmailSendResult } from '../src/modules/email/email.types.js';
 import { createEnquiriesRouter } from '../src/modules/enquiries/enquiries.routes.js';
 import { EnquiriesService } from '../src/modules/enquiries/enquiries.service.js';
+import { createFollowUpsRouter } from '../src/modules/follow-ups/followUps.routes.js';
+import { FollowUpsService } from '../src/modules/follow-ups/followUps.service.js';
+import { createTasksRouter } from '../src/modules/tasks/tasks.routes.js';
+import { TasksService } from '../src/modules/tasks/tasks.service.js';
 import { createMockAuthDatabase } from './helpers/mockAuthDb.js';
 
 const TEST_SECRET = 'enquiries-module-test-secret-32-chars-minimum';
@@ -47,6 +56,8 @@ function buildEnquiriesHarness() {
   const activityService = new ActivityService(prismaMock);
   const customersService = new CustomersService(prismaMock);
   const enquiriesService = new EnquiriesService(prismaMock);
+  const tasksService = new TasksService(prismaMock);
+  const followUpsService = new FollowUpsService(prismaMock);
   const { requireAuth, requireWorkspace } = createAuthMiddleware(
     prismaMock,
     () => TEST_SECRET
@@ -56,6 +67,8 @@ function buildEnquiriesHarness() {
     authService,
     requireAuthMiddleware: requireAuth,
     requireWorkspaceMiddleware: requireWorkspace,
+    loginLimiter: createAuthRateLimiter(100),
+    verifyEmailLimiter: createVerifyEmailRateLimiter(100),
   });
   const activityRouter = createActivityRouter({
     activityService,
@@ -72,16 +85,38 @@ function buildEnquiriesHarness() {
     requireAuthMiddleware: requireAuth,
     requireWorkspaceMiddleware: requireWorkspace,
   });
+  const taskRouter = createTasksRouter({
+    tasksService,
+    requireAuthMiddleware: requireAuth,
+    requireWorkspaceMiddleware: requireWorkspace,
+  });
+  const followUpRouter = createFollowUpsRouter({
+    followUpsService,
+    requireAuthMiddleware: requireAuth,
+    requireWorkspaceMiddleware: requireWorkspace,
+  });
 
   const app = createApp({
     authRouter,
     activityRouter,
     customerRouter,
     enquiryRouter,
+    taskRouter,
+    followUpRouter,
+    apiLimiter: createApiRateLimiter(500),
     cookieSecret: TEST_SECRET,
   });
 
-  return { app, state, prismaMock, provider, customersService, enquiriesService };
+  return {
+    app,
+    state,
+    prismaMock,
+    provider,
+    customersService,
+    enquiriesService,
+    tasksService,
+    followUpsService,
+  };
 }
 
 async function registerVerifyAndLogin(
@@ -885,5 +920,621 @@ describe('Stage 3: Enquiries Module', () => {
       .send({ prospectName: 'DB', title: 'DB Err', source: 'Email' });
     expect(unexpectedDbErr.status).toBe(500);
     expect(unexpectedDbErr.body.error.code).toBe('INTERNAL_SERVER_ERROR');
+  });
+});
+
+describe('Stage 3A.2: Prospect-to-Customer Conversion', () => {
+  let harness: ReturnType<typeof buildEnquiriesHarness>;
+
+  beforeEach(() => {
+    harness = buildEnquiriesHarness();
+  });
+
+  it('requires authentication, verified email, and valid Origin on convert-to-customer', async () => {
+    const unauth = await request(harness.app)
+      .post('/api/v1/enquiries/enq_1/convert-to-customer')
+      .set('Origin', ORIGIN)
+      .send({});
+    expect(unauth.status).toBe(401);
+
+    const account = await registerVerifyAndLogin(harness, {
+      name: 'Adaeze Okafor',
+      email: 'ada@lagospulse.ng',
+      businessName: 'Lagos Pulse Agency',
+    });
+
+    const missingOrigin = await account.agent
+      .post('/api/v1/enquiries/enq_1/convert-to-customer')
+      .send({});
+    expect(missingOrigin.status).toBe(403);
+    expect(missingOrigin.body.error.code).toBe('INVALID_ORIGIN');
+
+    const evilOrigin = await account.agent
+      .post('/api/v1/enquiries/enq_1/convert-to-customer')
+      .set('Origin', 'https://evil.example')
+      .send({});
+    expect(evilOrigin.status).toBe(403);
+    expect(evilOrigin.body.error.code).toBe('INVALID_ORIGIN');
+  });
+
+  it('converts a prospect enquiry using existing prospect details (empty & omitted body), preserves non-prospect fields, clears prospect fields, and records both ActivityEvents', async () => {
+    const account = await registerVerifyAndLogin(harness, {
+      name: 'Adaeze Okafor',
+      email: 'ada@lagospulse.ng',
+      businessName: 'Lagos Pulse Agency',
+    });
+
+    const receivedAt = '2026-11-01T09:30:00.000Z';
+    const createdEnquiry = await account.agent
+      .post('/api/v1/enquiries')
+      .set('Origin', ORIGIN)
+      .send({
+        prospectName: 'Kemi Adeyemi',
+        prospectPhone: '+2348091112222',
+        prospectEmail: 'KEMI@HorizonLabs.NG',
+        prospectCompany: 'Horizon Labs',
+        title: 'Q4 Launch Campaign',
+        description: 'Social + outdoor deliverables',
+        source: 'Instagram',
+        status: 'QUOTATION_SENT',
+        estimatedValue: '350000.00',
+        currency: 'NGN',
+        receivedAt,
+      });
+    expect(createdEnquiry.status).toBe(201);
+    const enquiryId = createdEnquiry.body.data.id as string;
+
+    // Schedule a follow-up so nextFollowUpAt is populated and verify it is preserved
+    const directFollowUpRes = await account.agent
+      .post('/api/v1/follow-ups')
+      .set('Origin', ORIGIN)
+      .send({
+        enquiryId,
+        dueAt: '2026-12-01T10:00:00.000Z',
+        notes: 'Check signed proposal',
+      });
+    expect(directFollowUpRes.status).toBe(201);
+
+    // Send POST with NO body at all (omitted body)
+    const convertRes = await account.agent
+      .post(`/api/v1/enquiries/${enquiryId}/convert-to-customer`)
+      .set('Origin', ORIGIN);
+
+    expect(convertRes.status).toBe(201);
+    expect(convertRes.body.success).toBe(true);
+    const { customer, enquiry, linkedRecordsUpdated } = convertRes.body.data;
+
+    expect(customer).toMatchObject({
+      businessId: account.workspace.id,
+      name: 'Kemi Adeyemi',
+      phone: '+2348091112222',
+      email: 'kemi@horizonlabs.ng',
+      companyName: 'Horizon Labs',
+      notes: null,
+      archivedAt: null,
+    });
+    expect(typeof customer.id).toBe('string');
+
+    expect(enquiry).toMatchObject({
+      id: enquiryId,
+      businessId: account.workspace.id,
+      customerId: customer.id,
+      customer: {
+        id: customer.id,
+        name: 'Kemi Adeyemi',
+        companyName: 'Horizon Labs',
+        archivedAt: null,
+      },
+      prospectName: null,
+      prospectPhone: null,
+      prospectEmail: null,
+      prospectCompany: null,
+      title: 'Q4 Launch Campaign',
+      description: 'Social + outdoor deliverables',
+      source: 'Instagram',
+      status: 'QUOTATION_SENT', // NOT auto-changed to WON
+      estimatedValue: '350000.00',
+      currency: 'NGN',
+      receivedAt,
+      nextFollowUpAt: '2026-12-01T10:00:00.000Z',
+      lostReason: null,
+      archivedAt: null,
+    });
+
+    expect(linkedRecordsUpdated).toEqual({
+      tasks: 0,
+      followUps: 1,
+    });
+
+    // Verify both ActivityEvents and their metadata
+    const customerActivities = await account.agent
+      .get('/api/v1/activity')
+      .query({ entityType: 'CUSTOMER', entityId: customer.id });
+    expect(customerActivities.status).toBe(200);
+    expect(customerActivities.body.data.items).toHaveLength(1);
+    expect(customerActivities.body.data.items[0]).toMatchObject({
+      entityType: 'CUSTOMER',
+      entityId: customer.id,
+      action: 'CUSTOMER_CREATED',
+      metadata: {
+        customerName: 'Kemi Adeyemi',
+        companyName: 'Horizon Labs',
+        convertedFromEnquiryId: enquiryId,
+      },
+    });
+
+    const enquiryActivities = await account.agent
+      .get('/api/v1/activity')
+      .query({ entityType: 'ENQUIRY', entityId: enquiryId, sortOrder: 'asc' });
+    expect(enquiryActivities.status).toBe(200);
+    const conversionEvent = enquiryActivities.body.data.items.find(
+      (ev: any) => ev.action === 'ENQUIRY_CONVERTED_TO_CUSTOMER'
+    );
+    expect(conversionEvent).toBeDefined();
+    expect(conversionEvent).toMatchObject({
+      entityType: 'ENQUIRY',
+      entityId: enquiryId,
+      action: 'ENQUIRY_CONVERTED_TO_CUSTOMER',
+      summary: 'Converted prospect enquiry Q4 Launch Campaign to customer Kemi Adeyemi',
+      metadata: {
+        customerId: customer.id,
+        customerName: 'Kemi Adeyemi',
+        linkedTasksUpdated: 0,
+        linkedFollowUpsUpdated: 1,
+        previousProspect: {
+          name: 'Kemi Adeyemi',
+          phone: '+2348091112222',
+          email: 'kemi@horizonlabs.ng',
+          company: 'Horizon Labs',
+        },
+      },
+    });
+  });
+
+  it('converts a prospect enquiry with explicit overrides and empty-body fallback cleanly', async () => {
+    const account = await registerVerifyAndLogin(harness, {
+      name: 'Adaeze Okafor',
+      email: 'ada@lagospulse.ng',
+      businessName: 'Lagos Pulse Agency',
+    });
+
+    // Enquiry missing prospectPhone initially
+    const enq1 = await account.agent
+      .post('/api/v1/enquiries')
+      .set('Origin', ORIGIN)
+      .send({
+        prospectName: 'Tunde Prospect',
+        prospectEmail: 'old@prospect.ng',
+        prospectCompany: 'Old Co',
+        title: 'Website Refresh',
+        source: 'Referral',
+      });
+    const enq1Id = enq1.body.data.id as string;
+
+    const convertOverrides = await account.agent
+      .post(`/api/v1/enquiries/${enq1Id}/convert-to-customer`)
+      .set('Origin', ORIGIN)
+      .send({
+        name: '  Tunde Adeyinka  ',
+        phone: ' +2348030009999 ',
+        email: '  TUNDE@NewCo.NG ',
+        companyName: '  New Co Ltd  ',
+        notes: '  Prefers WhatsApp updates before 11am  ',
+      });
+    expect(convertOverrides.status).toBe(201);
+    expect(convertOverrides.body.data.customer).toMatchObject({
+      name: 'Tunde Adeyinka',
+      phone: '+2348030009999',
+      email: 'tunde@newco.ng',
+      companyName: 'New Co Ltd',
+      notes: 'Prefers WhatsApp updates before 11am',
+    });
+
+    const convEvent = harness.state.activities.find(
+      (a) => a.entityId === enq1Id && a.action === 'ENQUIRY_CONVERTED_TO_CUSTOMER'
+    );
+    expect(convEvent?.metadata).toMatchObject({
+      previousProspect: {
+        name: 'Tunde Prospect',
+        phone: null,
+        email: 'old@prospect.ng',
+        company: 'Old Co',
+      },
+    });
+
+    // Empty {} body also works when enquiry already has prospectName and prospectPhone
+    const enq2 = await account.agent
+      .post('/api/v1/enquiries')
+      .set('Origin', ORIGIN)
+      .send({
+        prospectName: 'Ngozi Eze',
+        prospectPhone: '+2348025551234',
+        title: 'Retainer',
+        source: 'Direct',
+      });
+    const convertEmpty = await account.agent
+      .post(`/api/v1/enquiries/${enq2.body.data.id}/convert-to-customer`)
+      .set('Origin', ORIGIN)
+      .send({});
+    expect(convertEmpty.status).toBe(201);
+    expect(convertEmpty.body.data.customer.name).toBe('Ngozi Eze');
+    expect(convertEmpty.body.data.customer.phone).toBe('+2348025551234');
+  });
+
+  it('rejects missing prospectPhone, invalid overrides, strict extra fields, archived enquiries, already-linked enquiries (409), and nonexistent/cross-workspace enquiries (404)', async () => {
+    const accountA = await registerVerifyAndLogin(harness, {
+      name: 'Owner A',
+      email: 'owner-a@agency.ng',
+      businessName: 'Agency Alpha',
+    });
+    const accountB = await registerVerifyAndLogin(harness, {
+      name: 'Owner B',
+      email: 'owner-b@agency.ng',
+      businessName: 'Agency Beta',
+    });
+
+    // 1. Missing prospectPhone without phone override -> 400 VALIDATION_ERROR with fieldErrors.phone
+    const noPhoneEnq = await accountA.agent
+      .post('/api/v1/enquiries')
+      .set('Origin', ORIGIN)
+      .send({
+        prospectName: 'No Phone Prospect',
+        title: 'SEO Audit',
+        source: 'Email',
+      });
+    const noPhoneId = noPhoneEnq.body.data.id as string;
+
+    const failNoPhone = await accountA.agent
+      .post(`/api/v1/enquiries/${noPhoneId}/convert-to-customer`)
+      .set('Origin', ORIGIN)
+      .send({});
+    expect(failNoPhone.status).toBe(400);
+    expect(failNoPhone.body.error.code).toBe('VALIDATION_ERROR');
+    expect(failNoPhone.body.error.details.phone).toBeDefined();
+    expect(harness.state.customers).toHaveLength(0);
+
+    // 2. Invalid overrides (short name, short/empty phone, invalid email, forged businessId)
+    for (const badBody of [
+      { name: 'A', phone: '+2348012345678' },
+      { phone: '12' },
+      { phone: '   ' },
+      { phone: '+2348012345678', email: 'not-an-email' },
+      { phone: '+2348012345678', businessId: accountB.workspace.id },
+      { phone: '+2348012345678', customerId: 'cust_forged' },
+    ]) {
+      const badRes = await accountA.agent
+        .post(`/api/v1/enquiries/${noPhoneId}/convert-to-customer`)
+        .set('Origin', ORIGIN)
+        .send(badBody);
+      expect(badRes.status).toBe(400);
+      expect(badRes.body.error.code).toBe('VALIDATION_ERROR');
+    }
+
+    // 3. Archived enquiry -> 400 ARCHIVED_ENQUIRY_CONVERSION
+    const archivedEnq = await accountA.agent
+      .post('/api/v1/enquiries')
+      .set('Origin', ORIGIN)
+      .send({
+        prospectName: 'Archived Lead',
+        prospectPhone: '+2348010001111',
+        title: 'Old Campaign',
+        source: 'Referral',
+      });
+    const archivedId = archivedEnq.body.data.id as string;
+    await accountA.agent
+      .patch(`/api/v1/enquiries/${archivedId}`)
+      .set('Origin', ORIGIN)
+      .send({ archived: true });
+
+    const failArchived = await accountA.agent
+      .post(`/api/v1/enquiries/${archivedId}/convert-to-customer`)
+      .set('Origin', ORIGIN)
+      .send({});
+    expect(failArchived.status).toBe(400);
+    expect(failArchived.body.error.code).toBe('ARCHIVED_ENQUIRY_CONVERSION');
+
+    // 4. Already customer-linked enquiry -> 409 ENQUIRY_ALREADY_LINKED (both pre-linked and repeated conversion)
+    const validEnq = await accountA.agent
+      .post('/api/v1/enquiries')
+      .set('Origin', ORIGIN)
+      .send({
+        prospectName: 'Repeat Lead',
+        prospectPhone: '+2348012223333',
+        title: 'Design Retainer',
+        source: 'Website',
+      });
+    const validId = validEnq.body.data.id as string;
+
+    const firstConvert = await accountA.agent
+      .post(`/api/v1/enquiries/${validId}/convert-to-customer`)
+      .set('Origin', ORIGIN)
+      .send({});
+    expect(firstConvert.status).toBe(201);
+
+    const repeatConvert = await accountA.agent
+      .post(`/api/v1/enquiries/${validId}/convert-to-customer`)
+      .set('Origin', ORIGIN)
+      .send({});
+    expect(repeatConvert.status).toBe(409);
+    expect(repeatConvert.body.error.code).toBe('ENQUIRY_ALREADY_LINKED');
+
+    // Pre-existing customer-linked enquiry (never a prospect) also returns 409
+    const existingCustId = firstConvert.body.data.customer.id as string;
+    const preLinkedEnq = await accountA.agent
+      .post('/api/v1/enquiries')
+      .set('Origin', ORIGIN)
+      .send({
+        customerId: existingCustId,
+        title: 'Pre-linked Deal',
+        source: 'Referral',
+      });
+    expect(preLinkedEnq.status).toBe(201);
+    const convertPreLinked = await accountA.agent
+      .post(`/api/v1/enquiries/${preLinkedEnq.body.data.id}/convert-to-customer`)
+      .set('Origin', ORIGIN)
+      .send({});
+    expect(convertPreLinked.status).toBe(409);
+    expect(convertPreLinked.body.error.code).toBe('ENQUIRY_ALREADY_LINKED');
+
+    // 5. Nonexistent enquiry -> 404 ENQUIRY_NOT_FOUND
+    const missingEnq = await accountA.agent
+      .post('/api/v1/enquiries/enq_does_not_exist/convert-to-customer')
+      .set('Origin', ORIGIN)
+      .send({});
+    expect(missingEnq.status).toBe(404);
+    expect(missingEnq.body.error.code).toBe('ENQUIRY_NOT_FOUND');
+
+    // 6. Cross-workspace enquiry -> 404 ENQUIRY_NOT_FOUND (even with forged x-business-id)
+    const crossConvert = await accountB.agent
+      .post(`/api/v1/enquiries/${noPhoneId}/convert-to-customer`)
+      .set('Origin', ORIGIN)
+      .set('x-business-id', accountA.workspace.id)
+      .send({ phone: '+2348099998888' });
+    expect(crossConvert.status).toBe(404);
+    expect(crossConvert.body.error.code).toBe('ENQUIRY_NOT_FOUND');
+  });
+
+  it('propagates customerId onto linked tasks and both direct and task-only follow-ups without touching unrelated records', async () => {
+    const account = await registerVerifyAndLogin(harness, {
+      name: 'Adaeze Okafor',
+      email: 'ada@lagospulse.ng',
+      businessName: 'Lagos Pulse Agency',
+    });
+
+    const otherCustomer = await account.agent
+      .post('/api/v1/customers')
+      .set('Origin', ORIGIN)
+      .send({ name: 'Existing Client', phone: '+2348011112222' });
+    const otherCustomerId = otherCustomer.body.data.id as string;
+
+    const targetEnq = await account.agent
+      .post('/api/v1/enquiries')
+      .set('Origin', ORIGIN)
+      .send({
+        prospectName: 'Damilola Savage',
+        prospectPhone: '+2348039990000',
+        title: 'Product Launch',
+        source: 'Referral',
+      });
+    const targetEnqId = targetEnq.body.data.id as string;
+
+    const unrelatedEnq = await account.agent
+      .post('/api/v1/enquiries')
+      .set('Origin', ORIGIN)
+      .send({
+        prospectName: 'Other Prospect',
+        prospectPhone: '+2348041112222',
+        title: 'Other Deal',
+        source: 'Instagram',
+      });
+    const unrelatedEnqId = unrelatedEnq.body.data.id as string;
+
+    // Tasks linked to target enquiry (customerId = null)
+    const task1 = await account.agent
+      .post('/api/v1/tasks')
+      .set('Origin', ORIGIN)
+      .send({ enquiryId: targetEnqId, title: 'Draft media plan' });
+    const task2 = await account.agent
+      .post('/api/v1/tasks')
+      .set('Origin', ORIGIN)
+      .send({ enquiryId: targetEnqId, title: 'Confirm ad budget' });
+    const task1Id = task1.body.data.id as string;
+    const task2Id = task2.body.data.id as string;
+
+    // Unrelated task on another enquiry & task already linked to otherCustomer
+    const unrelatedTask = await account.agent
+      .post('/api/v1/tasks')
+      .set('Origin', ORIGIN)
+      .send({ enquiryId: unrelatedEnqId, title: 'Unrelated task' });
+    const alreadyCustTask = await account.agent
+      .post('/api/v1/tasks')
+      .set('Origin', ORIGIN)
+      .send({ customerId: otherCustomerId, title: 'Existing customer task' });
+
+    // Follow-up 1: direct enquiryId follow-up (taskId = null, customerId = null)
+    const directFu = await account.agent
+      .post('/api/v1/follow-ups')
+      .set('Origin', ORIGIN)
+      .send({
+        enquiryId: targetEnqId,
+        dueAt: '2026-12-02T10:00:00.000Z',
+        notes: 'Direct enquiry follow-up',
+      });
+
+    // Follow-up 2: task-only follow-up (enquiryId = null, taskId = task1Id, customerId = null)
+    const taskOnlyFu = await account.agent
+      .post('/api/v1/follow-ups')
+      .set('Origin', ORIGIN)
+      .send({
+        taskId: task1Id,
+        dueAt: '2026-12-03T10:00:00.000Z',
+        notes: 'Task-only follow-up',
+      });
+
+    // Follow-up 3: unrelated follow-up on other enquiry
+    const unrelatedFu = await account.agent
+      .post('/api/v1/follow-ups')
+      .set('Origin', ORIGIN)
+      .send({
+        enquiryId: unrelatedEnqId,
+        dueAt: '2026-12-04T10:00:00.000Z',
+        notes: 'Unrelated follow-up',
+      });
+
+    // Follow-up 4: follow-up already linked to otherCustomer
+    const alreadyCustFu = await account.agent
+      .post('/api/v1/follow-ups')
+      .set('Origin', ORIGIN)
+      .send({
+        customerId: otherCustomerId,
+        dueAt: '2026-12-05T10:00:00.000Z',
+        notes: 'Other customer follow-up',
+      });
+
+    const convertRes = await account.agent
+      .post(`/api/v1/enquiries/${targetEnqId}/convert-to-customer`)
+      .set('Origin', ORIGIN)
+      .send({});
+    expect(convertRes.status).toBe(201);
+    const newCustomerId = convertRes.body.data.customer.id as string;
+    expect(convertRes.body.data.linkedRecordsUpdated).toEqual({
+      tasks: 2,
+      followUps: 2,
+    });
+
+    // Verify Tasks
+    expect((await account.agent.get(`/api/v1/tasks/${task1Id}`)).body.data.customerId).toBe(
+      newCustomerId
+    );
+    expect((await account.agent.get(`/api/v1/tasks/${task2Id}`)).body.data.customerId).toBe(
+      newCustomerId
+    );
+    expect(
+      (await account.agent.get(`/api/v1/tasks/${unrelatedTask.body.data.id}`)).body.data.customerId
+    ).toBeNull();
+    expect(
+      (await account.agent.get(`/api/v1/tasks/${alreadyCustTask.body.data.id}`)).body.data.customerId
+    ).toBe(otherCustomerId);
+
+    // Verify FollowUps
+    expect(
+      (await account.agent.get(`/api/v1/follow-ups/${directFu.body.data.id}`)).body.data.customerId
+    ).toBe(newCustomerId);
+    expect(
+      (await account.agent.get(`/api/v1/follow-ups/${taskOnlyFu.body.data.id}`)).body.data.customerId
+    ).toBe(newCustomerId);
+    expect(
+      (await account.agent.get(`/api/v1/follow-ups/${unrelatedFu.body.data.id}`)).body.data.customerId
+    ).toBeNull();
+    expect(
+      (await account.agent.get(`/api/v1/follow-ups/${alreadyCustFu.body.data.id}`)).body.data.customerId
+    ).toBe(otherCustomerId);
+  });
+
+  it('rolls back customer creation, enquiry update, task/follow-up propagation, and activity events atomically on failure', async () => {
+    const account = await registerVerifyAndLogin(harness, {
+      name: 'Adaeze Okafor',
+      email: 'ada@lagospulse.ng',
+      businessName: 'Lagos Pulse Agency',
+    });
+
+    const enqRes = await account.agent
+      .post('/api/v1/enquiries')
+      .set('Origin', ORIGIN)
+      .send({
+        prospectName: 'Rollback Prospect',
+        prospectPhone: '+2348051234567',
+        prospectEmail: 'rollback@agency.ng',
+        prospectCompany: 'Rollback Co',
+        title: 'Rollback Deal',
+        source: 'Email',
+      });
+    const enquiryId = enqRes.body.data.id as string;
+
+    const taskRes = await account.agent
+      .post('/api/v1/tasks')
+      .set('Origin', ORIGIN)
+      .send({ enquiryId, title: 'Rollback Task' });
+    const taskId = taskRes.body.data.id as string;
+
+    const fuRes = await account.agent
+      .post('/api/v1/follow-ups')
+      .set('Origin', ORIGIN)
+      .send({ taskId, dueAt: '2026-12-05T10:00:00.000Z' });
+    const fuId = fuRes.body.data.id as string;
+
+    const baselineCustomers = harness.state.customers.length;
+    const baselineActivities = harness.state.activities.length;
+
+    // 1. Fail on activity creation after customer + enquiry + task + follow-up updates
+    harness.state.failNextActivityCreate = true;
+    const failActivity = await account.agent
+      .post(`/api/v1/enquiries/${enquiryId}/convert-to-customer`)
+      .set('Origin', ORIGIN)
+      .send({});
+    expect(failActivity.status).toBe(500);
+    expect(harness.state.customers).toHaveLength(baselineCustomers);
+    expect(harness.state.activities).toHaveLength(baselineActivities);
+
+    const enqAfterFail1 = (await account.agent.get(`/api/v1/enquiries/${enquiryId}`)).body.data;
+    expect(enqAfterFail1.customerId).toBeNull();
+    expect(enqAfterFail1.prospectName).toBe('Rollback Prospect');
+    expect(enqAfterFail1.prospectPhone).toBe('+2348051234567');
+    expect((await account.agent.get(`/api/v1/tasks/${taskId}`)).body.data.customerId).toBeNull();
+    expect((await account.agent.get(`/api/v1/follow-ups/${fuId}`)).body.data.customerId).toBeNull();
+
+    // 2. Fail on followUp.updateMany after customer + enquiry + task updates
+    harness.state.nextFollowUpError = new Error('Simulated follow-up propagation failure');
+    const failFollowUp = await account.agent
+      .post(`/api/v1/enquiries/${enquiryId}/convert-to-customer`)
+      .set('Origin', ORIGIN)
+      .send({});
+    expect(failFollowUp.status).toBe(500);
+    expect(harness.state.customers).toHaveLength(baselineCustomers);
+    expect(harness.state.activities).toHaveLength(baselineActivities);
+
+    const enqAfterFail2 = (await account.agent.get(`/api/v1/enquiries/${enquiryId}`)).body.data;
+    expect(enqAfterFail2.customerId).toBeNull();
+    expect((await account.agent.get(`/api/v1/tasks/${taskId}`)).body.data.customerId).toBeNull();
+  });
+
+  it('prevents duplicate customer creation on concurrent conversion attempts (one 201, one 409)', async () => {
+    const account = await registerVerifyAndLogin(harness, {
+      name: 'Adaeze Okafor',
+      email: 'ada@lagospulse.ng',
+      businessName: 'Lagos Pulse Agency',
+    });
+
+    const enqRes = await account.agent
+      .post('/api/v1/enquiries')
+      .set('Origin', ORIGIN)
+      .send({
+        prospectName: 'Concurrent Lead',
+        prospectPhone: '+2348076543210',
+        title: 'Concurrent Deal',
+        source: 'WhatsApp',
+      });
+    const enquiryId = enqRes.body.data.id as string;
+
+    const [res1, res2] = await Promise.all([
+      account.agent
+        .post(`/api/v1/enquiries/${enquiryId}/convert-to-customer`)
+        .set('Origin', ORIGIN)
+        .send({}),
+      account.agent
+        .post(`/api/v1/enquiries/${enquiryId}/convert-to-customer`)
+        .set('Origin', ORIGIN)
+        .send({}),
+    ]);
+
+    const statuses = [res1.status, res2.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([201, 409]);
+
+    const conflictRes = res1.status === 409 ? res1 : res2;
+    expect(conflictRes.body.error.code).toBe('ENQUIRY_ALREADY_LINKED');
+
+    expect(harness.state.customers).toHaveLength(1);
+    const updatedEnq = (await account.agent.get(`/api/v1/enquiries/${enquiryId}`)).body.data;
+    expect(updatedEnq.customerId).toBe(harness.state.customers[0].id);
   });
 });
